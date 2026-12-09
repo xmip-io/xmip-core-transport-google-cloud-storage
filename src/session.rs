@@ -19,6 +19,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use transport::Taken;
 use transport::error::Result;
+use transport::in_memory::Objects;
 
 use crate::origin;
 use codec::percent::decode;
@@ -51,11 +52,9 @@ pub fn bearer(token: &str) -> String {
 /// The far end: one token's objects, held in memory.
 pub struct Session {
     token: String,
-    objects: BTreeMap<String, Vec<u8>>,
-    /// Each object's generation: the count of writes this session had made
-    /// when it was written, so one written again has a new one.
-    generations: BTreeMap<String, u64>,
-    writes: u64,
+    /// The objects held, each stamped by the write that made it: its
+    /// generation, so one written again has a new one.
+    objects: Objects,
     timeout: Option<Duration>,
 }
 
@@ -63,8 +62,8 @@ pub struct Session {
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
-            .field("objects", &self.objects.len())
-            .field("writes", &self.writes)
+            .field("objects", &self.objects.all().len())
+            .field("writes", &self.objects.writes())
             .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
@@ -76,17 +75,16 @@ impl Session {
     pub fn new(token: &str) -> Self {
         Self {
             token: token.to_string(),
-            objects: BTreeMap::new(),
-            generations: BTreeMap::new(),
-            writes: 0,
+            objects: Objects::default(),
             timeout: None,
         }
     }
 
-    /// Give up on a client that stops mid-request after `timeout`.
+    /// Give up on a client that stops mid-request after `timeout`; wait as
+    /// long as the connection does where it is `None`.
     #[must_use]
-    pub const fn timing_out_after(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+    pub const fn timing_out_after(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -94,15 +92,17 @@ impl Session {
     #[must_use]
     pub fn with_objects(mut self, objects: BTreeMap<String, Vec<u8>>) -> Self {
         for (held, bytes) in objects {
-            self.write(held, bytes);
+            // Its generation is read back from the stamp a request asks
+            // after.
+            self.objects.write(held, bytes);
         }
         self
     }
 
     /// What is held now, keyed `bucket/name`, uploads and deletes included.
     #[must_use]
-    pub fn objects(&self) -> &BTreeMap<String, Vec<u8>> {
-        &self.objects
+    pub const fn objects(&self) -> &BTreeMap<String, Vec<u8>> {
+        self.objects.all()
     }
 
     /// Accept one connection on `listener`, answer its one request, and say
@@ -149,7 +149,7 @@ impl Session {
     /// Whether `request`'s `ifGenerationMatch`, where it carries one, names
     /// the generation `held` lies in now: `0` where nothing does.
     fn holds(&self, request: &Request, held: &str) -> bool {
-        let lying = self.generations.get(held).copied().unwrap_or_default();
+        let lying = self.objects.stamp(held).unwrap_or_default();
         request
             .query_value("ifGenerationMatch")
             .is_none_or(|wanted| wanted == lying.to_string())
@@ -160,21 +160,16 @@ impl Session {
             .query_value("prefix")
             .unwrap_or_default()
             .to_string();
-        let within = format!("{bucket}/");
         let items: Vec<Value> = self
             .objects
-            .iter()
-            .filter_map(|(held, bytes)| {
-                let name = held.strip_prefix(&within)?;
-                name.starts_with(&prefix).then(|| {
-                    let written = self.generations.get(held).copied().unwrap_or_default();
-                    resource(bucket, name, bytes.len(), written)
-                })
-            })
+            .listed(bucket, &prefix)
+            .map(|(name, bytes, written)| resource(bucket, name, bytes.len(), written))
             .collect();
         let mut listing = json!({ "kind": "storage#objects" });
-        if !items.is_empty() {
-            listing["items"] = Value::Array(items);
+        if !items.is_empty()
+            && let Some(fields) = listing.as_object_mut()
+        {
+            fields.insert("items".to_string(), Value::Array(items));
         }
         (
             Event::Listed {
@@ -209,30 +204,23 @@ impl Session {
         if !self.holds(request, &format!("{bucket}/{name}")) {
             return not_met();
         }
-        let written = self.write(format!("{bucket}/{name}"), request.body.clone());
+        let written = self
+            .objects
+            .write(format!("{bucket}/{name}"), request.body.clone());
         (
             Event::Stored(Taken::new(origin(bucket, name), request.body.clone())),
             answer(200, &resource(bucket, name, request.body.len(), written)),
         )
     }
 
-    /// Hold `bytes` as `held` in a new generation, and say which.
-    fn write(&mut self, held: String, bytes: Vec<u8>) -> u64 {
-        self.writes += 1;
-        self.generations.insert(held.clone(), self.writes);
-        self.objects.insert(held, bytes);
-        self.writes
-    }
-
     fn delete(&mut self, bucket: &str, name: &str, request: &Request) -> (Event, Response) {
         let held = format!("{bucket}/{name}");
-        if !self.objects.contains_key(&held) {
+        if self.objects.get(&held).is_none() {
             return refused(404, "notFound", &format!("No such object: {held}"));
         }
         if !self.holds(request, &held) {
             return not_met();
         }
-        self.generations.remove(&held);
         self.objects.remove(&held);
         (Event::Deleted(origin(bucket, name)), Response::new(204))
     }

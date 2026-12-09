@@ -26,7 +26,7 @@ use std::time::Duration;
 use serde_json::Value;
 use transport::Outgoing;
 use transport::error::{Result, protocol_error};
-use transport::listed::{AsListed, Object};
+use transport::listed::{AsListed, Buckets, Object};
 
 use codec::percent::encode;
 use http::endpoint::{Body, Connections, Offer};
@@ -71,10 +71,11 @@ impl Client {
         })
     }
 
-    /// Give up on an endpoint that stops answering after `timeout`.
+    /// Give up on an endpoint that stops answering after `timeout`; wait
+    /// as long as the connection does where it is `None`.
     #[must_use]
-    pub const fn timing_out_after(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+    pub const fn timing_out_after(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -84,53 +85,6 @@ impl Client {
     pub fn sharing(mut self, connections: Connections) -> Self {
         self.connections = connections;
         self
-    }
-
-    /// The object names under `prefix` in `bucket`, each with its
-    /// `generation`, as many as one listing carries — a thousand — so a
-    /// fuller prefix is taken a thousand at a time.
-    ///
-    /// # Errors
-    /// Where the endpoint refused, could not be reached, or did not answer
-    /// with a listing naming each object's `generation`.
-    pub fn list(&self, bucket: &str, prefix: &str) -> Result<Vec<Object>> {
-        let request = Request::new("GET", objects(bucket)).query("prefix", prefix);
-        let listing: Value = serde_json::from_slice(&self.call(request)?.body)
-            .map_err(|e| protocol_error(format!("a listing that is not JSON: {e}")))?;
-        let Some(items) = listing["items"].as_array() else {
-            return Ok(Vec::new());
-        };
-        items
-            .iter()
-            .map(|item| {
-                let named = |field: &str| {
-                    item[field].as_str().map(str::to_string).ok_or_else(|| {
-                        protocol_error(format!("a listed object without its {field}"))
-                    })
-                };
-                Ok((named("name")?, named("generation")?))
-            })
-            .collect()
-    }
-
-    /// The object `name` in `bucket` as listed, in `generation`.
-    ///
-    /// # Errors
-    /// Where the endpoint refused for another reason or could not be
-    /// reached.
-    pub fn get(&self, bucket: &str, name: &str, generation: &str) -> Result<AsListed<Vec<u8>>> {
-        let request = Request::new("GET", object(bucket, name)).query("alt", "media");
-        self.as_listed(request, generation, |answer| answer.body)
-    }
-
-    /// Delete the object `name` in `bucket` as listed, in `generation`.
-    ///
-    /// # Errors
-    /// Where the endpoint refused for another reason or could not be
-    /// reached.
-    pub fn delete(&self, bucket: &str, name: &str, generation: &str) -> Result<AsListed<()>> {
-        let request = Request::new("DELETE", object(bucket, name));
-        self.as_listed(request, generation, |_| ())
     }
 
     /// The object `name` in `bucket` in whichever generation it lies, or
@@ -174,27 +128,24 @@ impl Client {
         }
         let resource: Value = serde_json::from_slice(&judge(answer)?.body)
             .map_err(|e| protocol_error(format!("an upload answered with no JSON: {e}")))?;
-        let generation = resource["generation"].as_str().map(str::to_string);
+        let generation = resource
+            .get("generation")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         generation
             .map(Some)
             .ok_or_else(|| protocol_error("an uploaded object without its generation"))
     }
 
     /// `request` made on the condition that its object lies in
-    /// `generation`: what `held` makes of the answer, or
-    /// [`AsListed::Changed`] where it lies in another (`412`) or not at all
-    /// (`404`).
-    fn as_listed<T>(
-        &self,
-        request: Request,
-        generation: &str,
-        held: impl FnOnce(Response) -> T,
-    ) -> Result<AsListed<T>> {
+    /// `generation`: the answer, or [`AsListed::Changed`] where it lies in
+    /// another (`412`) or not at all (`404`).
+    fn as_listed(&self, request: Request, generation: &str) -> Result<AsListed<Response>> {
         let answer = self.exchange(request.query(IF_GENERATION_MATCH, generation))?;
         if matches!(answer.status, PRECONDITION_FAILED | NOT_FOUND) {
             return Ok(AsListed::Changed);
         }
-        judge(answer).map(|answer| AsListed::Held(held(answer)))
+        judge(answer).map(AsListed::Held)
     }
 
     fn call(&self, request: Request) -> Result<Response> {
@@ -215,6 +166,61 @@ impl Client {
             .header("Authorization", &self.authorization);
         self.connections
             .exchange_from(&self.endpoint, self.timeout, Offer::Http11, &request, body)
+    }
+}
+
+/// A receive's calls on a bucket, the bucket named in each: what the
+/// capability's `listed::Bucket` asks.
+impl Buckets for Client {
+    /// The object names under `prefix` in `bucket`, each with its
+    /// `generation`, as many as one listing carries — a thousand — so a
+    /// fuller prefix is taken a thousand at a time. Where the endpoint did
+    /// not answer with a listing naming each object's `generation`, an
+    /// error.
+    fn list(&self, bucket: &str, prefix: &str) -> Result<Vec<Object>> {
+        let request = Request::new("GET", objects(bucket)).query("prefix", prefix);
+        let listing: Value = serde_json::from_slice(&self.call(request)?.body)
+            .map_err(|e| protocol_error(format!("a listing that is not JSON: {e}")))?;
+        let Some(items) = listing.get("items").and_then(Value::as_array) else {
+            return Ok(Vec::new());
+        };
+        items
+            .iter()
+            .map(|item| {
+                let named = |field: &str| {
+                    item.get(field)
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            protocol_error(format!("a listed object without its {field}"))
+                        })
+                };
+                Ok((named("name")?, named("generation")?))
+            })
+            .collect()
+    }
+
+    /// The object `name` in `bucket` as listed, in `generation`.
+    fn get(&self, bucket: &str, name: &str, generation: &str) -> Result<AsListed<Vec<u8>>> {
+        let request = Request::new("GET", object(bucket, name)).query("alt", "media");
+        let listed = self.as_listed(request, generation)?;
+        Ok(listed.map(|answer| answer.body))
+    }
+
+    /// Delete the object `name` in `bucket` as listed, in `generation`.
+    fn delete(&self, bucket: &str, name: &str, generation: &str) -> Result<AsListed<()>> {
+        let request = Request::new("DELETE", object(bucket, name));
+        Ok(self.as_listed(request, generation)?.map(|_| ()))
+    }
+
+    /// A receive's claim, uploaded only where none lies:
+    /// [`Client::put_new`], which an archive's object is too.
+    fn create(&self, bucket: &str, name: &str, bytes: &[u8]) -> Result<Option<String>> {
+        self.put_new(bucket, name, bytes)
+    }
+
+    fn origin(&self, bucket: &str, name: &str) -> String {
+        crate::origin(bucket, name)
     }
 }
 
@@ -255,7 +261,12 @@ fn judge(response: Response) -> Result<Response> {
 fn reason(response: &Response) -> String {
     serde_json::from_slice::<Value>(&response.body)
         .ok()
-        .and_then(|error| error["error"]["message"].as_str().map(str::to_string))
+        .and_then(|error| {
+            error
+                .pointer("/error/message")?
+                .as_str()
+                .map(str::to_string)
+        })
         .unwrap_or_default()
 }
 
@@ -272,7 +283,8 @@ mod tests {
     fn both_ends(requests: usize) -> (Client, JoinHandle<(Session, Vec<Event>)>) {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let far_end = std::thread::spawn(move || {
-            let mut session = Session::new("ya29.token").timing_out_after(Duration::from_secs(2));
+            let mut session =
+                Session::new("ya29.token").timing_out_after(Some(Duration::from_secs(2)));
             let events: Vec<Event> = (0..requests)
                 .map(|_| session.serve_one(&listener).expect("served"))
                 .collect();
@@ -280,7 +292,7 @@ mod tests {
         });
         let client = Client::new(&format!("http://{address}"), &bearer("ya29.token"))
             .expect("endpoint")
-            .timing_out_after(Duration::from_secs(2));
+            .timing_out_after(Some(Duration::from_secs(2)));
         (client, far_end)
     }
 
@@ -329,10 +341,19 @@ mod tests {
         assert_eq!(there, None, "exists");
         let written = client.put_new("orders", "in/b", b"new").expect("written");
         assert_eq!(written.as_deref(), Some("2"), "its generation");
-        assert!(held(client.get("orders", "in/a", "2").expect("412")).is_none());
-        assert!(held(client.get("orders", "in/none", "1").expect("404")).is_none());
-        assert!(held(client.delete("orders", "in/a", "2").expect("412")).is_none());
-        assert!(held(client.delete("orders", "in/none", "1").expect("404")).is_none());
+        assert_matches!(held(client.get("orders", "in/a", "2").expect("412")), None);
+        assert_matches!(
+            held(client.get("orders", "in/none", "1").expect("404")),
+            None
+        );
+        assert_matches!(
+            held(client.delete("orders", "in/a", "2").expect("412")),
+            None
+        );
+        assert_matches!(
+            held(client.delete("orders", "in/none", "1").expect("404")),
+            None
+        );
         assert_eq!(
             client.read("orders", "in/a").expect("read"),
             Some(b"one".to_vec())
@@ -373,6 +394,6 @@ mod tests {
         let failure = judge(forbidden).expect_err("forbidden");
         assert!(!failure.retryable);
         assert_eq!(failure.message, "Cloud Storage answered 403 no");
-        assert!(Client::new("orders.local", "t").is_err());
+        assert_matches!(Client::new("orders.local", "t"), Err(_));
     }
 }

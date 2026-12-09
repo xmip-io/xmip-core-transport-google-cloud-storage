@@ -12,7 +12,7 @@
 //! talks to the service through [`crate::Client`].
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::fmt::{self, NumBuffer};
 use std::net::TcpListener;
 use std::time::Duration;
 
@@ -134,10 +134,15 @@ impl Session {
     /// Whether `request`'s `ifGenerationMatch`, where it carries one, names
     /// the generation `held` lies in now: `0` where nothing does.
     fn holds(&self, request: &Request, held: &str) -> bool {
-        let lying = self.objects.stamp(held).unwrap_or_default();
+        let mut digits = NumBuffer::new();
+        let lying = self
+            .objects
+            .stamp(held)
+            .unwrap_or_default()
+            .format_into(&mut digits);
         request
             .query_value("ifGenerationMatch")
-            .is_none_or(|wanted| wanted == lying.to_string())
+            .is_none_or(|wanted| wanted == lying)
     }
 
     fn list(&self, bucket: &str, request: &Request) -> (Event, Response) {
@@ -186,12 +191,11 @@ impl Session {
         let Some(name) = request.query_value("name") else {
             return refused(400, "required", "Required parameter: name");
         };
-        if !self.holds(request, &format!("{bucket}/{name}")) {
+        let held = format!("{bucket}/{name}");
+        if !self.holds(request, &held) {
             return not_met();
         }
-        let written = self
-            .objects
-            .write(format!("{bucket}/{name}"), request.body.clone());
+        let written = self.objects.write(held, request.body.clone());
         (
             Event::Stored(Taken::new(origin(bucket, name), request.body.clone())),
             answer(200, &resource(bucket, name, request.body.len(), written)),
@@ -236,9 +240,10 @@ fn not_met() -> (Event, Response) {
 }
 
 fn answer(status: u16, body: &Value) -> Response {
-    Response::new(status)
-        .header("Content-Type", "application/json; charset=UTF-8")
-        .body(body.to_string().as_bytes())
+    Response {
+        body: body.to_string().into_bytes(),
+        ..Response::new(status).header("Content-Type", "application/json; charset=UTF-8")
+    }
 }
 
 fn refused(status: u16, reason: &str, message: &str) -> (Event, Response) {

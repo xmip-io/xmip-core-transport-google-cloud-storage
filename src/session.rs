@@ -23,7 +23,7 @@ use transport::in_memory::Objects;
 
 use crate::origin;
 use codec::percent::decode;
-use http::server;
+use http::{bearer, server};
 use net::http::{Request, Response};
 
 /// What the client did, as [`Session::serve_one`] reports it.
@@ -39,14 +39,6 @@ pub enum Event {
     Deleted(String),
     /// The client was answered with this error reason.
     Refused(String),
-}
-
-/// The `Authorization` a far end expects of `token`: what a loopback's near
-/// end, built with the token rather than handed an identity, presents
-/// beside it, so the pair agree in one place.
-#[must_use]
-pub fn bearer(token: &str) -> String {
-    format!("Bearer {token}")
 }
 
 /// The far end: one token's objects, held in memory.
@@ -111,18 +103,11 @@ impl Session {
     /// # Errors
     /// Where the connection could not be accepted, broke, or sent nothing.
     pub fn serve_one(&mut self, listener: &TcpListener) -> Result<Event> {
-        // A far end holds no Clock: its one request counts on the
-        // operating system's.
-        let clock = std::sync::Arc::new(xcore::SystemClock);
-        server::serve_one(listener, self.timeout, clock, |request| {
-            self.answer(request)
-        })
+        server::serve_one_at_far_end(listener, self.timeout, |request| self.answer(request))
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        let bearer = bearer(&self.token);
-        let presented = request.header_value("authorization").unwrap_or_default();
-        if !codec::constant_time::equal(presented.as_bytes(), bearer.as_bytes()) {
+        if !bearer::presented(request, &self.token) {
             return refused(401, "authError", "Invalid Credentials");
         }
         let (upload, rest) = match request.path.strip_prefix("/upload") {

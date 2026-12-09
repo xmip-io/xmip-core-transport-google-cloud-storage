@@ -95,6 +95,7 @@ const LOOPBACK_OBJECT: &str = "probe.bin";
 #[cfg(feature = "default")]
 const LOOPBACK_TOKEN: &str = "ya29.probe";
 
+/// A bucket under a prefix, as a Location receives from it and sends to it.
 #[cfg(feature = "default")]
 #[derive(Clone)]
 pub struct GcsTransport {
@@ -119,10 +120,25 @@ pub struct GcsTransport {
     presenting: Option<transport::Presenting>,
 }
 
+/// Its token is a secret, so never shown.
+#[cfg(feature = "default")]
+impl std::fmt::Debug for GcsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GcsTransport")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("naming", &self.naming)
+            .field("timeout", &self.timeout)
+            .field("presenting", &self.presenting)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(feature = "default")]
 impl GcsTransport {
     /// Speak to the endpoint at `endpoint` — `http://host:port` or
-    /// `https://host:port`, `https://storage.googleapis.com` in the cloud —
+    /// `https://host:port`, `https://storage.googleapis.com` at Google —
     /// about `bucket`.
     #[must_use]
     pub fn new(endpoint: impl Into<String>, bucket: &str) -> Self {
@@ -379,6 +395,7 @@ mod tests {
     use std::io::Read;
     use std::thread::JoinHandle;
     use transport::Taken;
+    use transport::payload::edge_payloads;
     use xcore::settings::{Applies, Given};
 
     #[test]
@@ -771,19 +788,7 @@ mod tests {
         assert_eq!(pair.ceiling(), None);
     }
 
-    /// The System Tests' edge payloads, written here so the crate does not
-    /// depend on them.
-    fn edge_payloads() -> Vec<(&'static str, Vec<u8>)> {
-        vec![
-            ("empty", Vec::new()),
-            ("one byte", vec![0x2a]),
-            ("every byte", (0..=255).collect()),
-            ("nul run", vec![0; 512]),
-            ("high bytes", vec![0xff; 512]),
-            ("crlf storm", b"\r\n".repeat(400)),
-        ]
-    }
-
+    /// The capability's edge payloads (`transport::payload`).
     #[test]
     fn the_loopback_returns_the_edge_payloads_whole() {
         let pair = GcsTransport::loopback();

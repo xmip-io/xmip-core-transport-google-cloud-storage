@@ -20,6 +20,7 @@
 //! proceeds if no object with the specified name exists in the bucket"
 //! (the same page).
 
+use std::fmt;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -33,6 +34,8 @@ use http::status;
 use net::Endpoint;
 use net::http::{Request, Response};
 
+/// One Cloud Storage endpoint as a Location or an archive speaks to it,
+/// each request bearing the token its identity's presenter said.
 pub struct Client {
     endpoint: Endpoint,
     authorization: String,
@@ -40,6 +43,16 @@ pub struct Client {
     /// The connections kept to the service, shared with the transport
     /// that made this client.
     connections: Connections,
+}
+
+/// Its `Authorization` carries a secret, so is never shown.
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("endpoint", &self.endpoint)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Client {

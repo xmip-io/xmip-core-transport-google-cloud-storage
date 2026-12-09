@@ -379,18 +379,18 @@ mod tests {
     use std::io::Read;
     use std::thread::JoinHandle;
     use transport::Taken;
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, given};
 
     #[test]
     fn google_cloud_storage_declares_its_settings_and_reads_through_them() {
-        assert_eq!(GcsTransport::SETTINGS.problems(), Vec::<String>::new());
+        GcsTransport::SETTINGS.assert_sound();
         let endpoint = "https://storage.googleapis.com";
-        let given = [
-            ("bucket".to_string(), Given::Text("orders".to_string())),
-            ("prefix".to_string(), Given::Text("in/".to_string())),
-            ("timeout".to_string(), Given::Text("10s".to_string())),
+        let settings = [
+            given("bucket", "orders"),
+            given("prefix", "in/"),
+            given("timeout", "10s"),
         ];
-        let built = GcsTransport::open(endpoint, Applies::Receive, &given).expect("built");
+        let built = GcsTransport::open(endpoint, Applies::Receive, &settings).expect("built");
         assert_eq!(built.bucket, "orders");
         assert_eq!(built.prefix, "in/");
         assert_eq!(built.timeout, Some(Duration::from_secs(10)));
@@ -398,7 +398,7 @@ mod tests {
             built.token.is_empty() && built.presenting.is_none(),
             "the token is the Location's secret, which presenting gives"
         );
-        let Err(refused) = GcsTransport::open(endpoint, Applies::Send, &given[1..2]) else {
+        let Err(refused) = GcsTransport::open(endpoint, Applies::Send, &settings[1..2]) else {
             panic!("bucket is required");
         };
         assert!(
@@ -406,7 +406,7 @@ mod tests {
             "{}",
             refused.message
         );
-        let named = [("name".to_string(), Given::Text("n".to_string()))];
+        let named = [given("name", "n")];
         let Err(refused) = GcsTransport::open(endpoint, Applies::Receive, &named) else {
             panic!("a Receive Location names nothing it writes");
         };
@@ -422,11 +422,10 @@ mod tests {
     fn each_message_is_uploaded_under_its_own_name_in_the_prefix() {
         use transport::file_name::received_as;
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let given = [
-            text("bucket", "orders"),
-            text("prefix", "out/"),
-            text("name", "order-{message}.edi"),
+            given("bucket", "orders"),
+            given("prefix", "out/"),
+            given("name", "order-{message}.edi"),
         ];
         let location = format!("google-cloud-storage://http://{address}");
         let near = GcsTransport::open(&location, Applies::Send, &given)
@@ -708,7 +707,7 @@ mod tests {
         let drawn = Kept::drawn();
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let far_end = serve(node("http://x", &drawn).session(), listener, 1);
-        let given = [("bucket".to_string(), Given::Text("orders".to_string()))];
+        let given = [given("bucket", "orders")];
         let location = format!("google-cloud-storage://http://{address}");
         let kept = std::sync::Arc::new(Kept::default());
         let near = GcsTransport::open(&location, Applies::Send, &given)

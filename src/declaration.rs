@@ -4,7 +4,7 @@
 use xcore::settings::{Applies, Kind, Presence, Setting, Settings};
 
 /// Every setting a Location takes beyond its address, the JSON API's
-/// endpoint, `https://storage.googleapis.com` in the cloud. The bearer
+/// endpoint, `https://storage.googleapis.com` at Google. The bearer
 /// token is the Location's `secret`, never a setting, or a Party's `bearer`
 /// identity's (ADR-0019 clause 3). A Send Location's
 /// `name` is the capability's pattern (`transport::file_name::PATTERN`).

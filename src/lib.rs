@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads bytes a Party sent: a length or offset that does not fit is refused, \
+                  never a panic; a test indexes what it checked, and its panic is its failure"
+    )
+)]
 
 //! Streams that arrive as objects in a Cloud Storage bucket. One object is
 //! one Stream, its name kept beside it.
@@ -61,12 +70,12 @@ pub mod declaration;
 pub mod session;
 
 #[cfg(feature = "default")]
-use std::net::TcpListener;
-#[cfg(feature = "default")]
 use std::time::Duration;
 
 #[cfg(feature = "default")]
 pub use client::Client;
+#[cfg(feature = "default")]
+use http::bearer;
 #[cfg(feature = "default")]
 use http::endpoint::Connections;
 #[cfg(feature = "default")]
@@ -74,15 +83,17 @@ use net::{Endpoint, Target};
 #[cfg(feature = "default")]
 pub use session::{Event, Session};
 #[cfg(feature = "default")]
-use transport::error::{Result, protocol_error};
+use transport::error::Result;
+#[cfg(feature = "default")]
+use transport::listening::{self, Served};
 #[cfg(feature = "default")]
 use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
+#[cfg(feature = "default")]
+use transport::socket;
 #[cfg(feature = "default")]
 use transport::{ArrivalIdentity, NodeStart, claim::Claimant, file_name::Naming, listed::Claims};
 #[cfg(feature = "default")]
 use transport::{Arrived, Configured, Directions, ResourceClaim, Transport};
-#[cfg(feature = "default")]
-use transport::{listening::Listening, socket};
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
@@ -95,6 +106,7 @@ const LOOPBACK_OBJECT: &str = "probe.bin";
 #[cfg(feature = "default")]
 const LOOPBACK_TOKEN: &str = "ya29.probe";
 
+/// A bucket under a prefix, as a Location receives from it and sends to it.
 #[cfg(feature = "default")]
 #[derive(Clone)]
 pub struct GcsTransport {
@@ -119,10 +131,25 @@ pub struct GcsTransport {
     presenting: Option<transport::Presenting>,
 }
 
+/// Its token is a secret, so never shown.
+#[cfg(feature = "default")]
+impl std::fmt::Debug for GcsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GcsTransport")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("naming", &self.naming)
+            .field("timeout", &self.timeout)
+            .field("presenting", &self.presenting)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(feature = "default")]
 impl GcsTransport {
     /// Speak to the endpoint at `endpoint` — `http://host:port` or
-    /// `https://host:port`, `https://storage.googleapis.com` in the cloud —
+    /// `https://host:port`, `https://storage.googleapis.com` at Google —
     /// about `bucket`.
     #[must_use]
     pub fn new(endpoint: impl Into<String>, bucket: &str) -> Self {
@@ -170,24 +197,18 @@ impl GcsTransport {
             &channel,
             self.name(),
         )?;
-        let authorization = authorization.unwrap_or_else(|| session::bearer(&self.token));
+        let authorization = authorization.unwrap_or_else(|| bearer::authorization(&self.token));
         let client = Client::new(&self.endpoint, &authorization)?;
-        let client = client.sharing(self.connections.clone());
-        Ok(match self.timeout {
-            Some(timeout) => client.timing_out_after(timeout),
-            None => client,
-        })
+        Ok(client
+            .sharing(self.connections.clone())
+            .timing_out_after(self.timeout))
     }
 
     /// A far end that expects this transport's token, for a test or the
     /// System Tests to run on loopback.
     #[must_use]
     pub fn session(&self) -> Session {
-        let session = Session::new(&self.token);
-        match self.timeout {
-            Some(timeout) => session.timing_out_after(timeout),
-            None => session,
-        }
+        Session::new(&self.token).timing_out_after(self.timeout)
     }
 
     /// Where a target names the bucket and object itself —
@@ -347,18 +368,14 @@ impl Loopback for GcsTransport {
     /// until one stored.
     fn far_end(&self) -> Result<Box<dyn FarEnd>> {
         let mut session = self.session();
-        Ok(Box::new(Listening::new(
-            move |listener: &TcpListener| loop {
-                match session.serve_one(listener)? {
-                    Event::Stored(arrived) => return Ok(arrived),
-                    Event::Refused(reason) => {
-                        return Err(protocol_error(format!("the session refused: {reason}")));
-                    }
-                    _ => {}
-                }
-            },
-            socket::bind_tcp(&Endpoint::parse(&self.endpoint)?.address())?,
-        )))
+        let bound = socket::bind_tcp(&Endpoint::parse(&self.endpoint)?.address())?;
+        Ok(listening::serving_until_taken(bound, move |listener| {
+            Ok(match session.serve_one(listener)? {
+                Event::Stored(arrived) => Served::Taken(arrived),
+                Event::Refused(reason) => Served::Refused(reason),
+                _ => Served::Next,
+            })
+        }))
     }
 
     /// Upload the payload as one object, from a fresh near end presenting
@@ -375,10 +392,12 @@ impl Loopback for GcsTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::fixture;
     use std::assert_matches;
     use std::io::Read;
-    use std::thread::JoinHandle;
     use transport::Taken;
+    use transport::listed::Buckets;
+    use transport::payload::edge_payloads;
     use xcore::settings::{Applies, given};
 
     #[test]
@@ -432,7 +451,7 @@ mod tests {
             .expect("built")
             .with_token("ya29.token")
             .timing_out_after(Duration::from_secs(2));
-        let far_end = serve(near.session(), listener, 3);
+        let far_end = fixture::serving(near.session(), listener, 3, Session::serve_one);
         let (own, message) = (GcsTransport::own_target(&location), "0199f0a1-7c2e-7000");
         for name in [Some("1.edi"), Some("2.edi"), None] {
             let context = received_as(name);
@@ -464,19 +483,6 @@ mod tests {
             .timing_out_after(Duration::from_secs(2))
     }
 
-    fn serve(
-        mut session: Session,
-        listener: TcpListener,
-        requests: usize,
-    ) -> JoinHandle<(Session, Vec<Event>)> {
-        std::thread::spawn(move || {
-            let events = (0..requests)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
-            (session, events)
-        })
-    }
-
     #[test]
     fn an_object_is_got_when_read_deleted_when_accepted_and_left_when_refused_or_failed() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
@@ -484,7 +490,7 @@ mod tests {
         // Three uploads; a list, three claims, the one get read, its
         // delete, its claim's, the other two claims'; a list, a claim, a
         // get, a delete, its claim's; a list to see what is left.
-        let far_end = serve(near.session(), listener, 18);
+        let far_end = fixture::serving(near.session(), listener, 18, Session::serve_one);
         near.send("in/1.edi", b"UNA:+.? '").expect("a name alone");
         near.send("google-cloud-storage://orders/in/2.edi", b"")
             .expect("a full target");
@@ -578,7 +584,7 @@ mod tests {
         // An upload; the first's list and claim; the second's list, and its
         // read of the claim it finds as it starts; the first's get, delete
         // and its claim's; the second's list.
-        let far_end = serve(first.session(), listener, 9);
+        let far_end = fixture::serving(first.session(), listener, 9, Session::serve_one);
         first.send("in/1.edi", b"once").expect("upload");
         let won = first.receive().expect("listed");
         assert!(second.receive().expect("listed").is_empty(), "held");
@@ -608,7 +614,7 @@ mod tests {
         let near = node(&format!("http://{address}"), "ya29.token");
         // An upload; a list, a claim, its delete; a list; an upload again;
         // a list, a claim, a get, a delete, its claim's.
-        let far_end = serve(near.session(), listener, 11);
+        let far_end = fixture::serving(near.session(), listener, 11, Session::serve_one);
         near.send("in/1.edi", b"first").expect("upload");
         let refused = near.receive().expect("received").remove(0);
         refused
@@ -634,7 +640,7 @@ mod tests {
         // An upload; a list, a claim, a get; an upload over it; the delete
         // of the generation listed, its claim's; a list, a claim, a get, a
         // delete, its claim's.
-        let far_end = serve(near.session(), listener, 12);
+        let far_end = fixture::serving(near.session(), listener, 12, Session::serve_one);
         near.send("in/1.edi", b"first").expect("upload");
         let listed = near.receive().expect("listed").remove(0);
         let (_, mut body, told) = listed.into_parts();
@@ -664,7 +670,7 @@ mod tests {
         // An upload; a list, a claim; an upload over it; the get of the
         // generation listed, its claim's delete; a list, a claim, a get, a
         // delete, its claim's.
-        let far_end = serve(near.session(), listener, 11);
+        let far_end = fixture::serving(near.session(), listener, 11, Session::serve_one);
         near.send("in/1.edi", b"first").expect("upload");
         let listed = near.receive().expect("listed").remove(0);
         near.send("in/1.edi", b"second").expect("written over it");
@@ -685,7 +691,8 @@ mod tests {
     #[test]
     fn a_wrong_token_is_refused_with_the_apis_own_status_and_message() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let far_end = serve(node("http://x", "ya29.token").session(), listener, 1);
+        let session = node("http://x", "ya29.token").session();
+        let far_end = fixture::serving(session, listener, 1, Session::serve_one);
         let failure = node(&format!("http://{address}"), "ya29.other")
             .send("in/1.edi", b"x")
             .expect_err("refused");
@@ -706,7 +713,8 @@ mod tests {
         use transport::secured::Kept;
         let drawn = Kept::drawn();
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let far_end = serve(node("http://x", &drawn).session(), listener, 1);
+        let session = node("http://x", &drawn).session();
+        let far_end = fixture::serving(session, listener, 1, Session::serve_one);
         let given = [given("bucket", "orders")];
         let location = format!("google-cloud-storage://http://{address}");
         let kept = std::sync::Arc::new(Kept::default());
@@ -727,7 +735,8 @@ mod tests {
         let party_token = Kept::drawn();
         kept.set("party-x.storage", xcore::SecretKind::Password, &party_token);
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let far_end = serve(node("http://x", &party_token).session(), listener, 1);
+        let session = node("http://x", &party_token).session();
+        let far_end = fixture::serving(session, listener, 1, Session::serve_one);
         let party = kept.party(
             "party-x",
             &[(GcsTransport::OWN, "party-x", "party-x.storage")],
@@ -770,24 +779,12 @@ mod tests {
         assert_eq!(pair.ceiling(), None);
     }
 
-    /// The System Tests' edge payloads, written here so the crate does not
-    /// depend on them.
-    fn edge_payloads() -> Vec<(&'static str, Vec<u8>)> {
-        vec![
-            ("empty", Vec::new()),
-            ("one byte", vec![0x2a]),
-            ("every byte", (0..=255).collect()),
-            ("nul run", vec![0; 512]),
-            ("high bytes", vec![0xff; 512]),
-            ("crlf storm", b"\r\n".repeat(400)),
-        ]
-    }
-
+    /// The capability's edge payloads (`transport::payload`).
     #[test]
     fn the_loopback_returns_the_edge_payloads_whole() {
         let pair = GcsTransport::loopback();
         for (name, payload) in edge_payloads() {
-            assert!(pair.refuses(&payload).is_none(), "{name}");
+            assert_eq!(pair.refuses(&payload), None, "{name}");
             let arrived = pair.round(&payload).expect(name);
             assert_eq!(arrived.bytes, payload, "{name}");
         }

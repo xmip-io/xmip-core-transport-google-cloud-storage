@@ -9,52 +9,22 @@ use std::sync::Arc;
 
 use transport::claim::{Artifact, Claimed, ResourceClaim};
 use transport::error::Result;
-use transport::listed::{AsListed, Object, Store};
+use transport::listed::{Bucket, Store};
 
-use crate::{Client, GcsTransport, origin};
-
-/// One bucket under one prefix, spoken to through one client.
-pub struct Bucket {
-    client: Client,
-    /// The bucket's own name.
-    named: String,
-    prefix: String,
-}
-
-impl Store for Bucket {
-    fn list(&self) -> Result<Vec<Object>> {
-        self.client.list(&self.named, &self.prefix)
-    }
-
-    fn get(&self, name: &str, generation: &str) -> Result<AsListed<Vec<u8>>> {
-        self.client.get(&self.named, name, generation)
-    }
-
-    fn delete(&self, name: &str, generation: &str) -> Result<AsListed<()>> {
-        self.client.delete(&self.named, name, generation)
-    }
-
-    fn create(&self, name: &str, bytes: &[u8]) -> Result<Option<String>> {
-        self.client.put_new(&self.named, name, bytes)
-    }
-
-    fn origin(&self, name: &str) -> String {
-        origin(&self.named, name)
-    }
-}
+use crate::GcsTransport;
 
 impl GcsTransport {
-    /// The bucket this transport receives from, through a client of its
-    /// own.
+    /// The bucket this transport receives from, under its prefix, through
+    /// a client of its own (`Client`'s `listed::Buckets`).
     ///
     /// # Errors
     /// Where the endpoint is not an HTTP URL.
     pub fn bucket(&self) -> Result<Arc<dyn Store>> {
-        Ok(Arc::new(Bucket {
-            client: self.client()?,
-            named: self.bucket.clone(),
-            prefix: self.prefix.clone(),
-        }))
+        Ok(Arc::new(Bucket::new(
+            self.client()?,
+            self.bucket.clone(),
+            self.prefix.clone(),
+        )))
     }
 }
 

@@ -172,6 +172,10 @@ impl Client {
 /// A receive's calls on a bucket, the bucket named in each: what the
 /// capability's `listed::Bucket` asks.
 impl Buckets for Client {
+    fn unique_generation(&self) -> bool {
+        true
+    }
+
     /// The object names under `prefix` in `bucket`, each with its
     /// `generation`, as many as one listing carries — a thousand — so a
     /// fuller prefix is taken a thousand at a time. Where the endpoint did

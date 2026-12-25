@@ -505,12 +505,14 @@ mod tests {
         let first = arrived.pop().expect("first").taken().expect("accepted");
         assert_eq!(first.origin_uri, "google-cloud-storage://orders/in/1.edi");
         assert_eq!(first.bytes, b"UNA:+.? '");
+        let source = second.source_record().expect("object generation");
         second.failed().expect("left");
         third
             .refused(transport::Refusal::Unacceptable)
             .expect("left");
         let again = near.receive().expect("received again");
         assert_eq!(again.len(), 1, "the failed one, not the refused one");
+        assert_eq!(again[0].source_record(), Some(source));
         let again = again.into_iter().next().expect("one").taken().expect("ok");
         assert_eq!(again.origin_uri, "google-cloud-storage://orders/in/2.edi");
         assert_eq!(again.bytes, [] as [u8; 0]);

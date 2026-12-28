@@ -31,8 +31,10 @@
 //! token is the Location's secret, `secret = "<name>"`, a `password` the
 //! Administration Database keeps, or a Party's `bearer` identity's (ADR-0019
 //! clause 3), read at each request (ADR-0019, amendment 2026-10-29;
-//! ADR-0015, amendment 2026-11-25). Obtaining it is outside: a token Google
-//! issues expires within the hour, and is set again.
+//! ADR-0015, amendment 2026-11-25). A secret that is a service
+//! account's key file is exchanged for a token, renewed as a request finds
+//! it near its end or refused (`http::grant`); a token set as it is expires
+//! within the hour, and is set again.
 //!
 //! ```text
 //! client.rs    Xmip's side: list, get, delete, read, put, put_new; serde JSON
@@ -67,6 +69,8 @@ pub mod client;
 #[cfg(feature = "declaration")]
 pub mod declaration;
 #[cfg(feature = "default")]
+mod loopback;
+#[cfg(feature = "default")]
 pub mod session;
 
 #[cfg(feature = "default")]
@@ -75,9 +79,9 @@ use std::time::Duration;
 #[cfg(feature = "default")]
 pub use client::Client;
 #[cfg(feature = "default")]
-use http::bearer;
-#[cfg(feature = "default")]
 use http::endpoint::Connections;
+#[cfg(feature = "default")]
+use http::grant::{Grants, Reach};
 #[cfg(feature = "default")]
 use net::{Endpoint, Target};
 #[cfg(feature = "default")]
@@ -85,17 +89,16 @@ pub use session::{Event, Session};
 #[cfg(feature = "default")]
 use transport::error::Result;
 #[cfg(feature = "default")]
-use transport::listening::{self, Served};
-#[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
-#[cfg(feature = "default")]
-use transport::socket;
-#[cfg(feature = "default")]
-use transport::{ArrivalIdentity, NodeStart, claim::Claimant, file_name::Naming, listed::Claims};
-#[cfg(feature = "default")]
 use transport::{Arrived, Configured, Directions, ResourceClaim, Transport};
 #[cfg(feature = "default")]
+use transport::{NodeStart, claim::Claimant, file_name::Naming, listed::Claims};
+#[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
+
+/// The scope a service account's token is asked for: listing, reading,
+/// writing and deleting objects.
+#[cfg(feature = "default")]
+const SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
 
 /// What the loopback pair agrees on: one bucket, one object uploaded
 /// there, one bearer token the far end expects and the near end presents.
@@ -121,6 +124,8 @@ pub struct GcsTransport {
     /// The connections kept to the service, shared by every client this
     /// makes.
     connections: Connections,
+    /// The tokens had for a service account's key, shared by every clone.
+    grants: Grants,
     /// The claims this Location makes, and the objects it refused and left
     /// in the bucket, each with its `generation`; a clone shares them.
     claims: Claims,
@@ -161,6 +166,7 @@ impl GcsTransport {
             naming: Naming::default(),
             timeout: None,
             connections: Connections::new(),
+            grants: Grants::new(SCOPE),
             claims: Claims::new(Claimant::process()),
             presenting: None,
         }
@@ -181,24 +187,27 @@ impl GcsTransport {
     }
 
     /// The client this transport speaks through, presenting what the
-    /// identity it is handed says in `Authorization`, read now, or the
-    /// token it was built with.
+    /// identity it is handed says in `Authorization`, read now, a token had
+    /// for the service account's key it holds, or the token it was built
+    /// with.
     ///
     /// # Errors
     /// Where the endpoint is not an HTTP URL, the secret is not set, cannot
     /// be read or is no password, or its presenter refuses it.
     pub fn client(&self) -> Result<Client> {
-        let channel = transport::Channel::protected_if(Endpoint::parse(&self.endpoint)?.secure());
-        let presenting = self.presenting.as_ref();
-        let authorization = transport::presenting::said_in(
-            presenting,
-            transport::Frame::Authorization,
-            "",
-            &channel,
+        let channel = http::endpoint::channel(&Endpoint::parse(&self.endpoint)?);
+        let reach = Reach {
+            connections: self.connections.clone(),
+            timeout: self.timeout,
+        };
+        let authorization = self.grants.authorization(
+            self.presenting.as_ref(),
+            &self.token,
+            channel,
+            reach,
             self.name(),
         )?;
-        let authorization = authorization.unwrap_or_else(|| bearer::authorization(&self.token));
-        let client = Client::new(&self.endpoint, &authorization)?;
+        let client = Client::new(&self.endpoint, authorization)?;
         Ok(client
             .sharing(self.connections.clone())
             .timing_out_after(self.timeout))
@@ -252,6 +261,10 @@ impl Transport for GcsTransport {
         transport::Sending::Streamed(
             "the media upload's body is written as it is read, its Content-Length the Message's",
         )
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("an object is got whole by its first read")
     }
 
     /// One object, its name the prefix and the name the Message carries,
@@ -343,52 +356,6 @@ pub fn origin(bucket: &str, name: &str) -> String {
     format!("google-cloud-storage://{bucket}/{name}")
 }
 
-#[cfg(feature = "default")]
-impl GcsTransport {
-    /// Both ends on this machine: an ephemeral local port, one token the
-    /// far end expects and the near end presents, the loopback timeout.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("http://127.0.0.1:0", LOOPBACK_BUCKET)
-            .with_token(LOOPBACK_TOKEN)
-            .timing_out_after(LOOPBACK_TIMEOUT)
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for GcsTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Unnamed(
-            "an object names no sender: the bucket it was taken from is in its origin",
-        )
-    }
-
-    /// A bound session waiting for its one upload. The JSON API opens a
-    /// connection per call, so the session serves one request at a time
-    /// until one stored.
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        let mut session = self.session();
-        let bound = socket::bind_tcp(&Endpoint::parse(&self.endpoint)?.address())?;
-        Ok(listening::serving_until_taken(bound, move |listener| {
-            Ok(match session.serve_one(listener)? {
-                Event::Stored(arrived) => Served::Taken(arrived),
-                Event::Refused(reason) => Served::Refused(reason),
-                _ => Served::Next,
-            })
-        }))
-    }
-
-    /// Upload the payload as one object, from a fresh near end presenting
-    /// this transport's token, at the endpoint on `address`.
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        let near = Self {
-            endpoint: format!("http://{address}"),
-            ..self.clone()
-        };
-        near.send(LOOPBACK_OBJECT, payload)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,7 +364,9 @@ mod tests {
     use std::io::Read;
     use transport::Taken;
     use transport::listed::Buckets;
+    use transport::loopback::Loopback;
     use transport::payload::edge_payloads;
+    use transport::socket;
     use xcore::settings::{Applies, given};
 
     #[test]
@@ -688,6 +657,29 @@ mod tests {
         let (session, events) = far_end.join().expect("thread");
         assert_eq!(events[4], Event::Refused("conditionNotMet".to_string()));
         assert!(session.objects().is_empty(), "accepted, so deleted");
+    }
+
+    /// A Location whose secret is a service account's key uploads with a
+    /// token had for it, and one the service refuses is renewed within the
+    /// send, the body written again from its start.
+    #[test]
+    fn a_service_accounts_key_is_exchanged_and_a_refused_token_is_renewed() {
+        use transport::secured::Kept;
+        let server = fixture::TokenServer::issuing(&["ya29.first", "ya29.second"], 3600);
+        let kept = std::sync::Arc::new(Kept::default());
+        let key = fixture::service_account(server.uri());
+        kept.set("party-x.account", xcore::SecretKind::Password, &key);
+        let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
+        let session = node("http://x", "ya29.second").session();
+        let far_end = fixture::serving(session, listener, 2, Session::serve_one);
+        let near = node(&format!("http://{address}"), "")
+            .presenting(kept.presenting_in("party-x.account", GcsTransport::OWN))
+            .expect("a Location presents its secret");
+        near.send("order-1.edi", b"UNA").expect("uploaded");
+        let (session, events) = far_end.join().expect("thread");
+        assert_matches!(events[0], Event::Refused(_));
+        assert_eq!(session.objects().len(), 1);
+        assert_eq!(server.asked().len(), 2);
     }
 
     #[test]

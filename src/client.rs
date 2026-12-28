@@ -2,10 +2,10 @@
 //! with a bearer token over one connection.
 //!
 //! The JSON API, because it is one HTTP call per operation and answers in
-//! a shape serde reads. Obtaining the token is outside this crate: a
-//! Location is configured with one — from a service account, a metadata
-//! server, or an operator — and hands on what its identity's presenter
-//! says of it, `Authorization: Bearer` (`authenticate/bearer`), as it is.
+//! a shape serde reads. The token is what its identity's presenter says,
+//! `Authorization: Bearer` (`authenticate/bearer`), as it is, or one had for a
+//! service account's key and renewed as a call finds it near its end
+//! (`http::grant`).
 //!
 //! A listing stamps each object with its `generation`, and a receive gets
 //! and deletes it on the condition `ifGenerationMatch` that it still lies
@@ -26,19 +26,21 @@ use std::time::Duration;
 use serde_json::Value;
 use transport::Outgoing;
 use transport::error::{Result, protocol_error};
-use transport::listed::{AsListed, Buckets, Object};
+use transport::listed::{AsListed, Buckets, Object, Page, followed};
 
 use codec::percent::encode;
 use http::endpoint::{Body, Connections, Offer};
+use http::grant::Authorization;
 use http::status;
 use net::Endpoint;
 use net::http::{Request, Response};
 
 /// One Cloud Storage endpoint as a Location or an archive speaks to it,
-/// each request bearing the token its identity's presenter said.
+/// each request bearing the token its identity's presenter says, or one had for its service
+/// account's key.
 pub struct Client {
     endpoint: Endpoint,
-    authorization: String,
+    authorization: Authorization,
     timeout: Option<Duration>,
     /// The connections kept to the service, shared with the transport
     /// that made this client.
@@ -58,14 +60,17 @@ impl fmt::Debug for Client {
 impl Client {
     /// Speak to the Cloud Storage endpoint at `endpoint` — `http://host:port`
     /// or `https://host:port` — presenting `authorization`, the `Authorization`
-    /// value its identity's presenter said: `Bearer <token>`.
+    /// value its identity's presenter said, `Bearer <token>`, or one renewed
+    /// for a service account's key (`http::grant`).
     ///
     /// # Errors
-    /// Where `endpoint` is not an HTTP URL.
-    pub fn new(endpoint: &str, authorization: &str) -> Result<Self> {
+    /// Where `endpoint` is not an HTTP URL, or a token would go to it in
+    /// the clear ([`Authorization::to`]).
+    pub fn new(endpoint: &str, authorization: impl Into<Authorization>) -> Result<Self> {
+        let endpoint = Endpoint::parse(endpoint)?;
         Ok(Self {
-            endpoint: Endpoint::parse(endpoint)?,
-            authorization: authorization.to_string(),
+            authorization: authorization.into().to(&endpoint)?,
+            endpoint,
             timeout: None,
             connections: Connections::new(),
         })
@@ -161,11 +166,16 @@ impl Client {
     /// The answer to `request`'s head, its body `body` written after it as
     /// it is read, whatever its status.
     fn exchange_from(&self, request: Request, body: &dyn Body) -> Result<Response> {
-        let request = request
-            .header("Host", &self.endpoint.authority())
-            .header("Authorization", &self.authorization);
-        self.connections
-            .exchange_from(&self.endpoint, self.timeout, Offer::Http11, &request, body)
+        let request = request.header("Host", &self.endpoint.authority());
+        self.authorization.exchange(request, |request| {
+            self.connections.exchange_from(
+                &self.endpoint,
+                self.timeout,
+                Offer::Http11,
+                request,
+                body,
+            )
+        })
     }
 }
 
@@ -177,31 +187,18 @@ impl Buckets for Client {
     }
 
     /// The object names under `prefix` in `bucket`, each with its
-    /// `generation`, as many as one listing carries — a thousand — so a
-    /// fuller prefix is taken a thousand at a time. Where the endpoint did
-    /// not answer with a listing naming each object's `generation`, an
+    /// `generation`, a thousand an answer, each answer after the first
+    /// asked by the `nextPageToken` of the one before. Where the endpoint
+    /// did not answer with a listing naming each object's `generation`, an
     /// error.
     fn list(&self, bucket: &str, prefix: &str) -> Result<Vec<Object>> {
-        let request = Request::new("GET", objects(bucket)).query("prefix", prefix);
-        let listing: Value = serde_json::from_slice(&self.call(request)?.body)
-            .map_err(|e| protocol_error(format!("a listing that is not JSON: {e}")))?;
-        let Some(items) = listing.get("items").and_then(Value::as_array) else {
-            return Ok(Vec::new());
-        };
-        items
-            .iter()
-            .map(|item| {
-                let named = |field: &str| {
-                    item.get(field)
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .ok_or_else(|| {
-                            protocol_error(format!("a listed object without its {field}"))
-                        })
-                };
-                Ok((named("name")?, named("generation")?))
-            })
-            .collect()
+        followed(|token| {
+            let mut request = Request::new("GET", objects(bucket)).query("prefix", prefix);
+            if let Some(token) = token {
+                request = request.query("pageToken", token);
+            }
+            page(&self.call(request)?.body)
+        })
     }
 
     /// The object `name` in `bucket` as listed, in `generation`.
@@ -226,6 +223,30 @@ impl Buckets for Client {
     fn origin(&self, bucket: &str, name: &str) -> String {
         crate::origin(bucket, name)
     }
+}
+
+/// The objects a listing's answer names, and the token of the next: an
+/// answer may name none and still not be the last.
+///
+/// # Errors
+/// Where it is not JSON, or an object lacks its name or `generation`.
+fn page(answer: &[u8]) -> Result<Page> {
+    let listing: Value = serde_json::from_slice(answer)
+        .map_err(|e| protocol_error(format!("a listing that is not JSON: {e}")))?;
+    let text = |of: &Value, field: &str| of.get(field).and_then(Value::as_str).map(str::to_string);
+    let items = listing.get("items").and_then(Value::as_array);
+    let listed: Result<Vec<Object>> = items
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            let named = |field: &str| {
+                text(item, field)
+                    .ok_or_else(|| protocol_error(format!("a listed object without its {field}")))
+            };
+            Ok((named("name")?, named("generation")?))
+        })
+        .collect();
+    Ok((listed?, text(&listing, "nextPageToken")))
 }
 
 /// The condition a request carries on the generation its object lies in.
@@ -281,6 +302,7 @@ mod tests {
     use http::{bearer, fixture};
     use std::assert_matches;
     use std::thread::JoinHandle;
+    use transport::in_memory::PAGE;
     use transport::{Taken, socket};
 
     /// A session answering `requests` from a client presenting its token,
@@ -329,6 +351,22 @@ mod tests {
         assert_eq!(events[3], Event::Retrieved(origin.clone()));
         assert_eq!(events[4], Event::Deleted(origin));
         assert_eq!(events[5], Event::Refused("notFound".to_string()));
+    }
+
+    #[test]
+    fn a_listing_longer_than_one_answer_is_followed_to_its_end() {
+        let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
+        let names = || (0..=PAGE).map(|n| format!("in/{n:04} &.edi"));
+        let held = names().map(|name| (format!("orders/{name}"), Vec::new()));
+        let session = Session::new("ya29.token").with_objects(held.collect());
+        let far_end = fixture::serving(session, listener, 2, Session::serve_one);
+        let authorization = bearer::authorization("ya29.token");
+        let client = Client::new(&format!("http://{address}"), &authorization)
+            .expect("endpoint")
+            .timing_out_after(Some(Duration::from_secs(2)));
+        let listed = client.list("orders", "in/").expect("listed");
+        assert!(listed.into_iter().map(|(name, _)| name).eq(names()));
+        far_end.join().expect("thread");
     }
 
     #[test]

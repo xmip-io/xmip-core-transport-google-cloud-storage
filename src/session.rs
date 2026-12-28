@@ -150,16 +150,20 @@ impl Session {
             .query_value("prefix")
             .unwrap_or_default()
             .to_string();
-        let items: Vec<Value> = self
-            .objects
-            .listed(bucket, &prefix)
+        let after = request.query_value("pageToken");
+        let (page, next) = self.objects.page(bucket, &prefix, after);
+        let items: Vec<Value> = page
+            .into_iter()
             .map(|(name, bytes, written)| resource(bucket, name, bytes.len(), written))
             .collect();
         let mut listing = json!({ "kind": "storage#objects" });
-        if !items.is_empty()
-            && let Some(fields) = listing.as_object_mut()
-        {
-            fields.insert("items".to_string(), Value::Array(items));
+        if let Some(fields) = listing.as_object_mut() {
+            if !items.is_empty() {
+                fields.insert("items".to_string(), Value::Array(items));
+            }
+            if let Some(next) = next {
+                fields.insert("nextPageToken".to_string(), Value::from(next));
+            }
         }
         (
             Event::Listed {

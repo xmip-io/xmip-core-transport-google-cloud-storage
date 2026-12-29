@@ -203,7 +203,7 @@ impl GcsTransport {
         let authorization = self.grants.authorization(
             self.presenting.as_ref(),
             &self.token,
-            channel,
+            &channel,
             reach,
             self.name(),
         )?;

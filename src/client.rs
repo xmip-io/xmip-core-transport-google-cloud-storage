@@ -166,7 +166,7 @@ impl Client {
     /// The answer to `request`'s head, its body `body` written after it as
     /// it is read, whatever its status.
     fn exchange_from(&self, request: Request, body: &dyn Body) -> Result<Response> {
-        let request = request.header("Host", &self.endpoint.authority());
+        let request = request.header(codec::header::HOST, &self.endpoint.authority());
         self.authorization.exchange(request, |request| {
             self.connections.exchange_from(
                 &self.endpoint,
@@ -272,7 +272,7 @@ fn upload(bucket: &str, name: &str) -> Request {
     Request::new("POST", format!("/upload{}", objects(bucket)))
         .query("uploadType", "media")
         .query("name", name)
-        .header("Content-Type", "application/octet-stream")
+        .header(codec::header::CONTENT_TYPE, codec::mime::OCTET_STREAM)
 }
 
 /// A 2xx answer as it is; anything else as a failure naming the status and

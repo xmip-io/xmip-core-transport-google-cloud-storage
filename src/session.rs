@@ -182,7 +182,7 @@ impl Session {
             Some(bytes) => (
                 Event::Retrieved(origin(bucket, name)),
                 Response::new(200)
-                    .header("Content-Type", "application/octet-stream")
+                    .header(codec::header::CONTENT_TYPE, codec::mime::OCTET_STREAM)
                     .body(bytes),
             ),
         }
@@ -246,7 +246,10 @@ fn not_met() -> (Event, Response) {
 fn answer(status: u16, body: &Value) -> Response {
     Response {
         body: body.to_string().into_bytes(),
-        ..Response::new(status).header("Content-Type", "application/json; charset=UTF-8")
+        ..Response::new(status).header(
+            codec::header::CONTENT_TYPE,
+            "application/json; charset=UTF-8",
+        )
     }
 }
 
@@ -267,8 +270,8 @@ mod tests {
 
     fn bearing(request: Request) -> Request {
         request
-            .header("Host", "storage.local")
-            .header("Authorization", "Bearer ya29.token")
+            .header(codec::header::HOST, "storage.local")
+            .header(codec::header::AUTHORIZATION, "Bearer ya29.token")
     }
 
     #[test]
@@ -340,8 +343,8 @@ mod tests {
             )
         );
         assert!(session.objects().is_empty());
-        let wrong =
-            Request::new("GET", "/storage/v1/b/b/o").header("Authorization", "Bearer other");
+        let wrong = Request::new("GET", "/storage/v1/b/b/o")
+            .header(codec::header::AUTHORIZATION, "Bearer other");
         let (event, response) = session.answer(&wrong);
         assert_eq!(event, Event::Refused("authError".to_string()));
         assert_eq!(response.status, 401);

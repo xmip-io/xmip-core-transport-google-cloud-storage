@@ -85,9 +85,11 @@ use http::grant::{Grants, Reach};
 #[cfg(feature = "default")]
 use net::{Endpoint, Target};
 #[cfg(feature = "default")]
-pub use session::{Event, Session};
+pub use session::Session;
 #[cfg(feature = "default")]
 use transport::error::Result;
+#[cfg(feature = "default")]
+pub use transport::in_memory::Event;
 #[cfg(feature = "default")]
 use transport::{Arrived, Configured, Directions, ResourceClaim, Transport};
 #[cfg(feature = "default")]

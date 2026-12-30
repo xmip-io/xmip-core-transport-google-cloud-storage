@@ -279,30 +279,22 @@ fn upload(bucket: &str, name: &str) -> Request {
 /// the message the service put in the body, retryable where HTTP says come
 /// back.
 fn judge(response: Response) -> Result<Response> {
-    status::judge("Cloud Storage", response, reason, |_| false)
-}
-
-/// The message an error answer carries, or nothing.
-fn reason(response: &Response) -> String {
-    serde_json::from_slice::<Value>(&response.body)
-        .ok()
-        .and_then(|error| {
-            error
-                .pointer("/error/message")?
-                .as_str()
-                .map(str::to_string)
-        })
-        .unwrap_or_default()
+    status::judge(
+        "Cloud Storage",
+        response,
+        |answer| status::member(answer, "/error/message"),
+        |_| false,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Event, Session};
+    use crate::session::Session;
     use http::{bearer, fixture};
     use std::assert_matches;
     use std::thread::JoinHandle;
-    use transport::in_memory::PAGE;
+    use transport::in_memory::{Event, PAGE};
     use transport::{Taken, socket};
 
     /// A session answering `requests` from a client presenting its token,

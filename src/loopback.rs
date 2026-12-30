@@ -2,13 +2,12 @@
 //! loopback, the far end that stores one object, and the near end that
 //! uploads it.
 
-use net::Endpoint;
 use transport::error::Result;
-use transport::listening::{self, Served};
+use transport::in_memory;
 use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
-use transport::{ArrivalIdentity, Configured, Transport, socket};
+use transport::{ArrivalIdentity, Configured, Transport};
 
-use crate::{Event, GcsTransport, LOOPBACK_BUCKET, LOOPBACK_OBJECT, LOOPBACK_TOKEN};
+use crate::{GcsTransport, LOOPBACK_BUCKET, LOOPBACK_OBJECT, LOOPBACK_TOKEN};
 
 impl GcsTransport {
     /// Both ends on this machine: an ephemeral local port, one token the
@@ -33,14 +32,7 @@ impl Loopback for GcsTransport {
     /// until one stored.
     fn far_end(&self) -> Result<Box<dyn FarEnd>> {
         let mut session = self.session();
-        let bound = socket::bind_tcp(&Endpoint::parse(&self.endpoint)?.address())?;
-        Ok(listening::serving_until_taken(bound, move |listener| {
-            Ok(match session.serve_one(listener)? {
-                Event::Stored(arrived) => Served::Taken(arrived),
-                Event::Refused(reason) => Served::Refused(reason),
-                _ => Served::Next,
-            })
-        }))
+        in_memory::storing(&self.endpoint, move |listener| session.serve_one(listener))
     }
 
     /// Upload the payload as one object, from a fresh near end presenting

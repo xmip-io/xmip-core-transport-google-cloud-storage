@@ -19,27 +19,12 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use transport::Taken;
 use transport::error::Result;
-use transport::in_memory::Objects;
+use transport::in_memory::{Event, Objects};
 
 use crate::origin;
 use codec::percent::decode;
-use http::{bearer, server};
+use http::{bearer, server, status};
 use net::http::{Request, Response};
-
-/// What the client did, as [`Session::serve_one`] reports it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Event {
-    /// The client listed `prefix` in `bucket`.
-    Listed { bucket: String, prefix: String },
-    /// The client fetched this object.
-    Retrieved(String),
-    /// The client uploaded an object; here is the Stream.
-    Stored(Taken),
-    /// The client deleted this object.
-    Deleted(String),
-    /// The client was answered with this error reason.
-    Refused(String),
-}
 
 /// The far end: one token's objects, held in memory.
 pub struct Session {
@@ -170,7 +155,7 @@ impl Session {
                 bucket: bucket.to_string(),
                 prefix,
             },
-            answer(200, &listing),
+            status::json(200, &listing),
         )
     }
 
@@ -202,7 +187,7 @@ impl Session {
         let written = self.objects.write(held, request.body.clone());
         (
             Event::Stored(Taken::new(origin(bucket, name), request.body.clone())),
-            answer(200, &resource(bucket, name, request.body.len(), written)),
+            status::json(200, &resource(bucket, name, request.body.len(), written)),
         )
     }
 
@@ -243,16 +228,6 @@ fn not_met() -> (Event, Response) {
     )
 }
 
-fn answer(status: u16, body: &Value) -> Response {
-    Response {
-        body: body.to_string().into_bytes(),
-        ..Response::new(status).header(
-            codec::header::CONTENT_TYPE,
-            "application/json; charset=UTF-8",
-        )
-    }
-}
-
 fn refused(status: u16, reason: &str, message: &str) -> (Event, Response) {
     let body = json!({
         "error": {
@@ -261,7 +236,10 @@ fn refused(status: u16, reason: &str, message: &str) -> (Event, Response) {
             "errors": [{ "message": message, "domain": "global", "reason": reason }],
         }
     });
-    (Event::Refused(reason.to_string()), answer(status, &body))
+    (
+        Event::Refused(reason.to_string()),
+        status::json(status, &body),
+    )
 }
 
 #[cfg(test)]

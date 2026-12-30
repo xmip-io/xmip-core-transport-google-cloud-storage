@@ -3,7 +3,7 @@
 //!
 //! The JSON API, because it is one HTTP call per operation and answers in
 //! a shape serde reads. The token is what its identity's presenter says,
-//! `Authorization: Bearer` (`authenticate/bearer`), as it is, or one had for a
+//! `Authorization: Bearer` (`identity/bearer`), as it is, or one had for a
 //! service account's key and renewed as a call finds it near its end
 //! (`http::grant`).
 //!

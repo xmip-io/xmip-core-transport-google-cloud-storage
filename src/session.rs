@@ -216,8 +216,13 @@ fn resource(bucket: &str, name: &str, size: usize, written: u64) -> Value {
         "size": size.to_string(),
         "generation": written.to_string(),
         "etag": format!("CK{written}EAE="),
+        "updated": WRITTEN,
     })
 }
+
+/// When every object the service's side here holds was written: it keeps no
+/// time of its own.
+pub(crate) const WRITTEN: &str = "2026-10-04T08:00:00.000Z";
 
 /// The service's answer to a condition that does not hold.
 fn not_met() -> (Event, Response) {

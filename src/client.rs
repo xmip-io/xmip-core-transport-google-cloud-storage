@@ -26,7 +26,7 @@ use std::time::Duration;
 use serde_json::Value;
 use transport::Outgoing;
 use transport::error::{Result, protocol_error};
-use transport::listed::{AsListed, Buckets, Object, Page, followed};
+use transport::listed::{AsListed, Buckets, Entry, Page, followed};
 
 use codec::percent::encode;
 use http::endpoint::{Body, Connections, Offer};
@@ -191,7 +191,7 @@ impl Buckets for Client {
     /// asked by the `nextPageToken` of the one before. Where the endpoint
     /// did not answer with a listing naming each object's `generation`, an
     /// error.
-    fn list(&self, bucket: &str, prefix: &str) -> Result<Vec<Object>> {
+    fn list(&self, bucket: &str, prefix: &str) -> Result<Vec<Entry>> {
         followed(|token| {
             let mut request = Request::new("GET", objects(bucket)).query("prefix", prefix);
             if let Some(token) = token {
@@ -235,7 +235,7 @@ fn page(answer: &[u8]) -> Result<Page> {
         .map_err(|e| protocol_error(format!("a listing that is not JSON: {e}")))?;
     let text = |of: &Value, field: &str| of.get(field).and_then(Value::as_str).map(str::to_string);
     let items = listing.get("items").and_then(Value::as_array);
-    let listed: Result<Vec<Object>> = items
+    let listed: Result<Vec<Entry>> = items
         .into_iter()
         .flatten()
         .map(|item| {
@@ -243,7 +243,11 @@ fn page(answer: &[u8]) -> Result<Page> {
                 text(item, field)
                     .ok_or_else(|| protocol_error(format!("a listed object without its {field}")))
             };
-            Ok((named("name")?, named("generation")?))
+            Ok(Entry::new(
+                named("name")?,
+                named("generation")?,
+                text(item, "updated").as_deref(),
+            ))
         })
         .collect();
     Ok((listed?, text(&listing, "nextPageToken")))
@@ -291,6 +295,7 @@ fn judge(response: Response) -> Result<Response> {
 mod tests {
     use super::*;
     use crate::session::Session;
+    use crate::session::WRITTEN;
     use http::{bearer, fixture};
     use std::assert_matches;
     use std::thread::JoinHandle;
@@ -328,7 +333,11 @@ mod tests {
         }
         assert_eq!(
             client.list("orders", "in/").expect("list"),
-            vec![("in/a b.edi".to_string(), "1".to_string())],
+            vec![Entry::new(
+                "in/a b.edi".to_string(),
+                "1".to_string(),
+                Some(WRITTEN)
+            )],
             "the first object written, in its generation"
         );
         let got = client.get("orders", "in/a b.edi", "1").expect("get");
@@ -357,7 +366,7 @@ mod tests {
             .expect("endpoint")
             .timing_out_after(Some(Duration::from_secs(2)));
         let listed = client.list("orders", "in/").expect("listed");
-        assert!(listed.into_iter().map(|(name, _)| name).eq(names()));
+        assert!(listed.into_iter().map(|entry| entry.name).eq(names()));
         far_end.join().expect("thread");
     }
 
